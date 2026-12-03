@@ -1,116 +1,117 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ToolsPortable.Locks
 {
+    /// <summary>
+    /// A FIFO async lock. Usage: using (await myLock.LockAsync()) { ... }
+    /// </summary>
     public class MyAsyncLock
     {
-        private List<MyLockInstance> _locks = new List<MyLockInstance>();
+        private readonly object _sync = new object();
+        private readonly LinkedList<Waiter> _waiters = new LinkedList<Waiter>();
+        private bool _isHeld;
 
-        private class MyLockInstance : IDisposable
+        private sealed class Waiter
+        {
+            public readonly TaskCompletionSource<IDisposable> Tcs = new TaskCompletionSource<IDisposable>(TaskCreationOptions.RunContinuationsAsynchronously);
+            public CancellationTokenSource TimeoutCts;
+        }
+
+        private sealed class Releaser : IDisposable
         {
             private MyAsyncLock _host;
-            private TaskCompletionSource<IDisposable> _startCompletionSource;
 
-            public MyLockInstance(MyAsyncLock host)
+            public Releaser(MyAsyncLock host)
             {
                 _host = host;
             }
 
-            public static Task<IDisposable> CreateAsync(MyAsyncLock host, int millisecondTimeout)
-            {
-                var instance = new MyLockInstance(host);
-
-                lock (host)
-                {
-                    host._locks.Add(instance);
-
-                    // If there aren't any ahead of this
-                    if (host._locks.Count == 1)
-                    {
-                        // Just start it immediately
-                        return Task.FromResult<IDisposable>(instance);
-                    }
-
-                    // Otherwise, we need to set up a completion source
-                    // which will be triggered after the one before it completes
-                    instance._startCompletionSource = new TaskCompletionSource<IDisposable>();
-
-                    if (millisecondTimeout != int.MaxValue)
-                    {
-                        instance.ConfigureTimeout(millisecondTimeout);
-                    }
-
-                    return instance._startCompletionSource.Task;
-                }
-            }
-
-            private async void ConfigureTimeout(int millisecondTimeout)
-            {
-                await Task.Delay(millisecondTimeout);
-                
-                // If the task isn't completed yet, 
-                if (!_startCompletionSource.Task.IsCompleted)
-                {
-                    lock (_host)
-                    {
-                        // Check that it's not completed again
-                        if (!_startCompletionSource.Task.IsCompleted)
-                        {
-                            // If so, throw the exception
-                            _startCompletionSource.TrySetException(new TimeoutException("Timeout exceeded and lock not established"));
-
-                            // And dispose this
-                            Dispose();
-                        }
-                    }
-                }
-            }
-
-            private void Start()
-            {
-                if (_startCompletionSource != null)
-                {
-                    // If timeout occurred
-                    if (_startCompletionSource.Task.IsFaulted)
-                    {
-                        // Do nothing
-                        return;
-                    }
-
-                    // Otherwise we're starting the lock
-                    else
-                    {
-                        var succeeded = _startCompletionSource.TrySetResult(this);
-                        if (!succeeded)
-                        {
-                            Dispose();
-                        }
-                    }
-                }
-            }
-
             public void Dispose()
             {
-                lock (_host)
-                {
-                    _host._locks.Remove(this);
-
-                    var next = _host._locks.FirstOrDefault();
-                    if (next != null)
-                    {
-                        next.Start();
-                    }
-                }
+                // Idempotent: a double Dispose must never release someone else's lock
+                var host = Interlocked.Exchange(ref _host, null);
+                host?.Release();
             }
         }
 
         public Task<IDisposable> LockAsync(int millisecondTimeout = int.MaxValue)
         {
-            return MyLockInstance.CreateAsync(this, millisecondTimeout);
+            Waiter waiter;
+            LinkedListNode<Waiter> node;
+
+            lock (_sync)
+            {
+                if (!_isHeld)
+                {
+                    _isHeld = true;
+                    return Task.FromResult<IDisposable>(new Releaser(this));
+                }
+
+                if (millisecondTimeout == 0)
+                {
+                    return Task.FromException<IDisposable>(new TimeoutException("Timeout exceeded and lock not established"));
+                }
+
+                waiter = new Waiter();
+                node = _waiters.AddLast(waiter);
+
+                if (millisecondTimeout != int.MaxValue && millisecondTimeout != Timeout.Infinite)
+                {
+                    waiter.TimeoutCts = new CancellationTokenSource();
+                }
+            }
+
+            if (waiter.TimeoutCts != null)
+            {
+                _ = Task.Delay(millisecondTimeout, waiter.TimeoutCts.Token).ContinueWith(t =>
+                {
+                    if (t.IsCanceled)
+                    {
+                        return;
+                    }
+
+                    lock (_sync)
+                    {
+                        // Only time out if still waiting in the queue
+                        if (node.List == null)
+                        {
+                            return;
+                        }
+
+                        _waiters.Remove(node);
+                    }
+
+                    waiter.Tcs.TrySetException(new TimeoutException("Timeout exceeded and lock not established"));
+                }, TaskScheduler.Default);
+            }
+
+            return waiter.Tcs.Task;
+        }
+
+        private void Release()
+        {
+            Waiter next;
+
+            lock (_sync)
+            {
+                if (_waiters.Count == 0)
+                {
+                    _isHeld = false;
+                    return;
+                }
+
+                // Ownership transfers directly to the next waiter (lock stays held)
+                next = _waiters.First.Value;
+                _waiters.RemoveFirst();
+            }
+
+            next.TimeoutCts?.Cancel();
+
+            // Continuations run asynchronously, so caller code never executes inside Release
+            next.Tcs.TrySetResult(new Releaser(this));
         }
     }
 }

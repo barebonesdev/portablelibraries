@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace ToolsPortable.Locks
@@ -9,6 +10,7 @@ namespace ToolsPortable.Locks
     /// <summary>
     /// Can be released from any thread (doesn't have to be released from same thread that calls it)
     /// </summary>
+    [Obsolete("This class is obsolete, use MyAsyncLock instead in the meantime. This class may have bugs.")]
     public class MyAsyncReadWriteLock
     {
         private abstract class MyLockQueueItem
@@ -35,7 +37,7 @@ namespace ToolsPortable.Locks
                 LockHost = lockHost;
                 if (!alreadyLocked)
                 {
-                    _lockedCompletionSource = new TaskCompletionSource<bool>();
+                    _lockedCompletionSource = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
                 }
             }
 
@@ -88,7 +90,10 @@ namespace ToolsPortable.Locks
 
             public override void Release()
             {
-                Finish();
+                lock (LockHost._lock)
+                {
+                    Finish();
+                }
             }
         }
 
@@ -104,7 +109,8 @@ namespace ToolsPortable.Locks
 
             public void Dispose()
             {
-                _queueItem.Release();
+                var item = System.Threading.Interlocked.Exchange(ref _queueItem, null);
+                item?.Release();
             }
         }
 
@@ -186,15 +192,7 @@ namespace ToolsPortable.Locks
                 }
             }
 
-            try
-            {
-                await TimeoutTask.Create(queueItem.LockedTask, millisecondsTimeout);
-            }
-            catch (TimeoutException)
-            {
-                queueItem.Release();
-                throw new TimeoutException("Timeout exceeded and lock not established.");
-            }
+            await WaitForLockAsync(queueItem, answer, millisecondsTimeout);
             return answer;
         }
 
@@ -234,16 +232,33 @@ namespace ToolsPortable.Locks
                 }
             }
 
+            await WaitForLockAsync(queueItem, answer, millisecondsTimeout);
+            return answer;
+        }
+
+        private static async Task WaitForLockAsync(MyLockQueueItem queueItem, IDisposable answer, int millisecondsTimeout)
+        {
+            if (millisecondsTimeout == int.MaxValue || millisecondsTimeout == System.Threading.Timeout.Infinite)
+            {
+                await queueItem.LockedTask;
+                return;
+            }
+
+            if (millisecondsTimeout < 0)
+            {
+                answer.Dispose();
+                throw new ArgumentOutOfRangeException(nameof(millisecondsTimeout));
+            }
+
             try
             {
-                await TimeoutTask.Create(queueItem.LockedTask, millisecondsTimeout);
+                await queueItem.LockedTask.WaitAsync(TimeSpan.FromMilliseconds(millisecondsTimeout));
             }
             catch (TimeoutException)
             {
-                queueItem.Release();
+                answer.Dispose();
                 throw new TimeoutException("Timeout exceeded and lock not established.");
             }
-            return answer;
         }
     }
 }
